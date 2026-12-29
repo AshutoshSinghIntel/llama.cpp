@@ -10146,7 +10146,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                             ne02, stride_batch_x, ne12, stride_batch_y);
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
-                                        !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
+                                        !quantize_y && ne10 == kpad && ne01 > 8 && batch_aligned;
 
     const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
@@ -11088,19 +11088,25 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids  = dst->src[2];
-    bool use_vec_id = ids->ne[1] <= 8;
+    const int64_t n_tokens  = ids->ne[1];
+    const int64_t n_per_tok = ids->ne[0];
+    const int64_t n_experts = src0->ne[2];
+
+    bool use_vec_id = n_tokens <= 8;
     if (!device->coopmat2) {
         // Tiled mul_mat_id is slow at low batch without coopmat2; keep the
         // vector path while the routed density is low.
-        const int64_t n_tokens  = ids->ne[1];
-        const int64_t n_per_tok = ids->ne[0];
-        const int64_t n_experts = src0->ne[2];
         // With coopmat2 off, NVIDIA crosses to the tiled path earlier than AMD/Intel does.
         const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_NVIDIA ? 32 : 64;
         use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
     }
 
-    return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    // with bf16 matrix cores, tiled BF16 is faster than mat-vec above 0.375 tokens per expert (without them it runs a scalar shader)
+    if (src0->type == GGML_TYPE_BF16 && device->coopmat_bf16_support && (device->coopmat2 || device->coopmat_support)) {
+        use_vec_id &= n_tokens == 1 || 8 * n_tokens * n_per_tok <= 3 * n_experts;
+    }
+
+    return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
